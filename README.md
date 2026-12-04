@@ -1,6 +1,11 @@
 # eo-flim-selvin
 python code for analyzing eo-flim data (specifically for single molecules) with square wave excitation. includes pycromanager scripts too
 
+# Easy start pipeline
+1. Use bead images to calculate registration.json (or use previous json) with `bead_registration.py`
+2. Register the two view data with `run_registration.py`
+3. Get phasor plots with `run_dft_phasor.py`
+
 # Pipeline
 1. Use bead images to calculate registration.json (or use previous json)
 2. Register the two view data with register_all.py

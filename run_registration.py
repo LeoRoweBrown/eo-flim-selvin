@@ -2,6 +2,9 @@ import tkinter as tk
 from tkinter import filedialog
 import subprocess
 
+# Register a directory full of data. File dialog box prompt for choosing registration.json file
+# and unregistered data with top (ungated) and bottom (gated) views 
+
 root = tk.Tk()
 root.withdraw()
 

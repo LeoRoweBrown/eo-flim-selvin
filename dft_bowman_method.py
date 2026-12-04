@@ -1,3 +1,10 @@
+"""
+CLI-based code using the discrete Fourier transform method from Adam's phasor FLIM preprint
+
+See run_dft_phasor.py for more user friendly version that calls this
+Probably should refactor this to take regular arguments or dataclass etc.
+"""
+
 import numpy as np
 import argparse
 from pathlib import Path
@@ -18,7 +25,7 @@ def main():
                    help="full path to registered IRF data")
     p.add_argument("--out", type=Path)
     p.add_argument("--freq", type=float, default=40.0, help="RF frequency [MHz] of laser")
-    p.add_argument("--phase-step", type=float, default=30.0, help="RF phase step between frames [deg]")
+    p.add_argument("--phase-step", type=float, default=None, help="RF phase step between frames [deg]")
     p.add_argument("--period", type=float, default=180.0, help="gating period in RF phase [deg]")
     p.add_argument("--harmonics", type=int, default=2, help="max harmonics in the fit (capped by #phases)")
     p.add_argument("--bin", type=int, default=8, help="spatial binning for the maps")
@@ -26,12 +33,13 @@ def main():
     p.add_argument("--roi-center", type=int, nargs=2, default=None, metavar=("Y", "X"),
                    help="ROI centre [full-res px] (default: centroid of the mask)")
     p.add_argument("--bg", type=float, default=100, help="fixed camera offset (default: from image margins)")
-    p.add_argument("--use-g", action="store_true")
+    p.add_argument("--use-u", action="store_true")
     p.add_argument("--hide-plots", action="store_true")
     p.add_argument("--duty-cycle", type=float, default=0.5)
     p.add_argument("--use-average-roi-irf", action="store_true")
     args = p.parse_args()
 
+    gate_idx = 0 if args.use_u else 1
     # data files: a folder -> every *_registered.tif in it
     files = []
     for d in args.data:
@@ -57,7 +65,7 @@ def main():
     irf = irf[..., y_start:y_end, x_start:x_end]
     if args.use_average_roi_irf:
         irf = irf.mean(axis=(-2, -1))       # (T, 2): one IRF phasor for the whole ROI
-    dft_irf = ft_data(irf, args.phase_step, args.period, bg=args.bg)
+    dft_irf = ft_data(irf, args.phase_step, args.period, bg=args.bg, gate_idx=gate_idx)
     del irf
 
     freq = args.freq #  * 360 / args.period
@@ -69,11 +77,12 @@ def main():
         print(f"[{n}/{len(files)}] {label}")
         try:
             data = imread(path).astype(np.float32)[..., y_start:y_end, x_start:x_end] - args.bg
-            dft = ft_data(data, args.phase_step, args.period, bg=args.bg) / dft_irf
+            dft = ft_data(data, args.phase_step, args.period, bg=args.bg, gate_idx=gate_idx) / dft_irf
             del data
             if data_dir is not None:
                 np.save(data_dir / f"{label}.npy", dft)
             plot_phasor(dft, label, freq, save_path=save_path, close=args.hide_plots)
+            plot_lifetime_hist(dft, f"{label}_hist", freq, save_path=save_path, close=args.hide_plots)
         except Exception as e:  # keep going; report at the end
             print(f"  FAILED ({type(e).__name__}: {e})")
             failed.append(label)
@@ -92,6 +101,7 @@ def plot_phasor(dft, label, freq, save_path=None, close=True):
     omega = 2*np.pi*freq*1e6
     tau = np.array([1e-9, 2e-9, 3e-9, 5e-9, 10e-9])
     g_markers = 1/(1 + (omega*tau)**2)
+    # s_markers = omega*tau/(1 + (omega*tau)**2)
     s_markers = g_markers * omega*tau
     plt.figure()
     dft = dft[np.isfinite(dft)]  # histogram2d needs 1-D input without NaN/inf
@@ -115,6 +125,34 @@ def plot_phasor(dft, label, freq, save_path=None, close=True):
     if close:
         plt.close()
 
+def plot_lifetime_hist(dft, label, freq, save_path=None, close=True):
+    """Plot histogram of lifetimes using the DFT data to calculate phase and modulation lifetime."""
+    
+    omega = 2*np.pi*freq*1e6
+    dft = dft[np.isfinite(dft)]
+    g = dft.real
+    s = dft.imag
+    # g = 1/(1 + (omega*tau)**2)
+    # s = omega*tau/(1 + (omega*tau)**2)
+
+    tau_phi = s/(omega*g)
+    tau_mod = 1/omega * np.sqrt(1/(g**2 + s**2) - 1)
+
+    fh, axs = plt.subplots(2, 1, figsize=(6, 8))
+    axs[0].hist(tau_phi*1e9, bins=50, alpha=0.7, label='Phase Lifetime', range=(-1, 10))
+    axs[1].hist(tau_mod*1e9, bins=50, alpha=0.7, label='Modulation Lifetime', range=(-1, 10))
+    axs[0].set_xlabel('Lifetime (ns)')
+    axs[1].set_xlabel('Lifetime (ns)')
+    axs[0].set_ylabel('Frequency')
+    axs[1].set_ylabel('Frequency')
+    axs[0].legend()
+    axs[1].legend()
+    plt.title(label, fontsize=8)
+    if save_path is not None:
+        plt.savefig(save_path / f"{label}.png")
+    if close:
+        plt.close()
+
 def ft_data(data, phase_step, period, gate_idx=1, bg=100, threshold=0):
     """DFT of the IRF data."""
     
@@ -122,11 +160,13 @@ def ft_data(data, phase_step, period, gate_idx=1, bg=100, threshold=0):
     g_over_gplusu = data[:,gate_idx,...] / (data[:,1,...] + data[:,0,...])
     g_mask = data[:, gate_idx, ...] < threshold
     u_mask = data[:, 0, ...] < threshold
-    # AND operation on two masks
+    # OR operation on two masks
     g_and_u_mask = g_mask | u_mask
     g_over_gplusu[g_and_u_mask] = np.nan
 
     # get phases
+    if phase_step is None:
+        phase_step = period / data.shape[0]
     phases = np.array([phase_step*i for i in range(data.shape[0])])
     k = np.exp(1j * 2 * np.pi * phases / period)
     print("phases size", phases.size)

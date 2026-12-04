@@ -1,6 +1,9 @@
 """
 Two-view registration from beads: an affine transform mapping the top view onto the bottom view.
 
+This code is baically all Claude-generated, but I feel confident that you can validate the output
+by just seeing that the registration works (by eye)
+
 Steps
 -----
 1. Split row: middle of the dark gap between the views (or --split).
@@ -195,7 +198,7 @@ def main():
     p.add_argument("--n-boot", type=int, default=200, help="bootstrap resamples for the transform error")
     p.add_argument("--px-nm", type=float, default=None, help="sample-plane pixel size [nm], to also report nm")
     args = p.parse_args()
-
+    print("calculating registration from beads...")
     stack, file = load_stack(args.stack)
     out = args.out or DEFAULT_OUT / (args.stack.name if args.stack.is_dir() else file.parent.name)
     out.mkdir(parents=True, exist_ok=True)

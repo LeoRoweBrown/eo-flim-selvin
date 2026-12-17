@@ -48,9 +48,34 @@ def main():
     p.add_argument("--phase-sign", type=int, default=-1, choices=(1, -1),
                    help="+1: a longer lifetime moves the trace to LATER frames; -1: to earlier frames "
                         "(lifetime_lut.py needed -1 for the data since 22 Oct)")
+    p.add_argument("--ignore-last-phase", action="store_true",
+                   help="ignore the last phase frame")
     args = p.parse_args()
 
     taus, curves, omega = generate_luts(args)
+
+    # pixel (0, 0) is in the NaN margin: plot the mean over a central 50 x 50 px ROI instead
+    cy, cx = curves.shape[-2] // 2, curves.shape[-1] // 2
+    roi = curves[..., cy - 25:cy + 25, cx - 25:cx + 25]
+    if not np.isfinite(roi).any():
+        raise ValueError("central ROI is all NaN (IRF below threshold?)")
+    lut = np.nanmean(roi, axis=(-2, -1))                         # (n_phase, n_tau)
+    step = args.phase_step if args.phase_step is not None else args.period / curves.shape[0]
+
+    f = plt.figure(figsize=(8, 6))
+    for i in range(curves.shape[0]):
+        plt.plot(taus * 1e9, lut[i], label=f"phase offset {i * step:.0f} deg")
+    plt.xlabel("lifetime (ns)")
+    plt.ylabel("U/(G+U)" if not args.use_g else "G/(G+U)")
+    plt.title(f"IRF {args.irf[0].name}, f_gate {omega / 2 / np.pi / 1e6:.0f} MHz, {curves.shape[0]} phases, "
+              f"central 50x50 px", fontsize=8)
+    plt.legend()
+    plt.tight_layout()
+    if args.out is not None:
+        args.out.mkdir(parents=True, exist_ok=True)
+        plt.savefig(args.out / f"{args.irf[0].name.removesuffix('.tif')}_lut_curves.png", dpi=120)
+    if not args.hide_plots:
+        plt.show()
 
     if args.out is not None:
         args.out.mkdir(parents=True, exist_ok=True)
@@ -65,6 +90,8 @@ def main():
 def generate_luts(args, threshold=50):
     # float first: uint16 - 100 wraps below 0
     irf = imread(args.irf[0]).astype(np.float32) - args.bg      # (n_phase, 2, Y, X)
+    if args.ignore_last_phase:
+        irf = irf[:-1, ...]
 
     # by default idx=0 is U and idx=1 is G
     # NOTE: default (no --use-g) gives U/(G+U); with --use-g it is G/(G+U).
@@ -99,30 +126,47 @@ def calculate_convolution(r, taus, omega, tau_ref=0.0, phase_sign=1):
     """Convolve the IRF trace r (n_phase, ...) with normalised exponential decays.
 
     Returns (n_phase, n_tau, ...): the trace a sample of each lifetime would give.
+
+    Same idea as Bowman's traceConv.m: repeat the trace over many gate periods (repmat, so decay
+    from earlier periods wraps round), convolve with exp(-t/tau), keep one period from the middle.
+    Unlike traceConv, the trace is first linearly interpolated onto a fine time grid (up x finer):
+    with only 6 frames the frame spacing (4 ns at 40 MHz) is longer than the lifetimes, and
+    convolving at the frame times alone gets tau_phase wrong by a factor ~3.
+
+    Every pixel gets the same operation, so it is done once on unit traces (one per frame) and
+    the result applied to all pixels as an (n, n) matrix: curves = conv @ r.
     """
-    # get fourier series coefficients: r_k = (1/N) sum_n R[n] e^(+2 pi i n k / N)
-    # R[0] is DC, R[1] is the gate fundamental (40 MHz for 20 MHz RF), R[2] its 2nd harmonic,
-    # R[3] the Nyquist term (for 6 frames). rfft keeps only n >= 0 (the rest are complex conjugates)
-    R = np.fft.rfft(r, axis=0)                                   # (n_harm, ...)
-    n = np.arange(R.shape[0])[:, None]                          # (n_harm, 1) for broadcasting
+    n = r.shape[0]
+    up, reps = 100, 10
+    m = n * up                                                  # fine samples per gate period
+    t = np.arange(reps * m) * (2 * np.pi / omega) / m           # fine time axis over reps periods [s]
 
-    # response of harmonic n to a decay of lifetime tau: |H| = demodulation, arg H = phase delay
-    H = 1 / (1 + 1j * n * omega * taus[None, :])                # (n_harm, n_tau)
-
-    # the IRF dye has its own lifetime: its trace already carries H(tau_ref), so divide it out
-    H = H / (1 / (1 + 1j * n * omega * tau_ref))                # (n_harm, n_tau)
-
-    # direction of the delay along the frames: with numpy's convention H delays the trace to later
-    # frames; if increasing frame index moves the gate the other way, the delay is the conjugate
+    # phase_sign -1: frames run backwards in time, so flip, convolve, flip back (Bowman's fliplr)
     if phase_sign == -1:
-        H = np.conj(H)
+        r = r[::-1]
 
-    # add singleton axes so H (n_harm, n_tau, 1, 1) broadcasts against R (n_harm, 1, Y, X)
-    H = H.reshape(H.shape + (1,) * (r.ndim - 1))
-    # multiply each harmonic by its response (= convolution in time), then back to frames.
-    # n=r.shape[0] is needed: from 4 harmonics irfft can't tell 6 frames from 7
-    curves = np.fft.irfft(R[:, None, ...] * H, n=r.shape[0], axis=0)
-    return curves.astype(np.float32)                            # (n_phase, n_tau, ...)
+    # the IRF dye has its own lifetime tau_ref: remove it first (only needed if tau_ref > 0)
+    if tau_ref > 0:
+        k = np.arange(n // 2 + 1).reshape((-1,) + (1,) * (r.ndim - 1))
+        r = np.fft.irfft(np.fft.rfft(r, axis=0) * (1 + 1j * k * omega * tau_ref), n=n, axis=0)
+
+    # unit traces (column p = 1 in frame p, 0 elsewhere), interpolated onto the fine grid, repmat'ed
+    fine = np.arange(m) / up                                    # fine grid in units of frames
+    unit = np.stack([np.interp(fine, np.arange(n), np.eye(n)[p], period=n) for p in range(n)], 1)
+    long = np.tile(unit, (reps, 1))                             # (reps * m, n)
+    frames = (reps // 2) * m + np.arange(n) * up                # fine index of each frame, middle period
+
+    curves = np.empty((n, len(taus)) + r.shape[1:], np.float32)
+    for j, tau in enumerate(taus):
+        decay = np.exp(-t / tau) if tau > 0 else (t == 0).astype(float)
+        decay /= decay.sum()                                    # normalised: keeps the ratio's mean
+        # convolution at the frame times: out[i] = sum_s decay[s] * long[i - s]
+        conv = np.stack([decay[:i + 1] @ long[i::-1] for i in frames])     # (n, n)
+        curves[:, j] = np.tensordot(conv, r, axes=(1, 0))
+
+    if phase_sign == -1:
+        curves = curves[::-1]
+    return curves                                               # (n_phase, n_tau, ...)
 
 
 if __name__ == "__main__":

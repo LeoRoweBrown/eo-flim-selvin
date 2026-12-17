@@ -26,10 +26,10 @@ def main():
     p.add_argument("--out", type=Path)
     p.add_argument("--freq", type=float, default=40.0, help="RF frequency [MHz] of laser")
     p.add_argument("--phase-step", type=float, default=None, help="RF phase step between frames [deg]")
-    p.add_argument("--period", type=float, default=180.0, help="gating period in RF phase [deg]")
+    p.add_argument("--period", type=float, default=360.0, help="gating period in RF phase [deg]")
     p.add_argument("--harmonics", type=int, default=2, help="max harmonics in the fit (capped by #phases)")
     p.add_argument("--bin", type=int, default=8, help="spatial binning for the maps")
-    p.add_argument("--roi", type=int, nargs=2, default=[200,200], help="ROI dimensions [Y, X]")
+    p.add_argument("--roi", type=int, nargs=2, default=[1000,2000], help="ROI dimensions [Y, X]")
     p.add_argument("--roi-center", type=int, nargs=2, default=None, metavar=("Y", "X"),
                    help="ROI centre [full-res px] (default: centroid of the mask)")
     p.add_argument("--bg", type=float, default=100, help="fixed camera offset (default: from image margins)")
@@ -37,6 +37,10 @@ def main():
     p.add_argument("--hide-plots", action="store_true")
     p.add_argument("--duty-cycle", type=float, default=0.5)
     p.add_argument("--use-average-roi-irf", action="store_true")
+    p.add_argument("--threshold", type=float, default=0.0, help="threshold (excluding bg)")
+    p.add_argument("--ignore-last-phase", action="store_true")
+    p.add_argument("--tau-ref", type=float, default=0.0, help="lifetime of the IRF dye [ns] (MB ~0.3)")
+    p.add_argument("--subtract-blank", type=Path, default=None, help="path to the blank image to subtract")
     args = p.parse_args()
 
     gate_idx = 0 if args.use_u else 1
@@ -62,6 +66,8 @@ def main():
         args.roi_center = [irf.shape[-2] // 2, irf.shape[-1] // 2]
     y_start, y_end, x_start, x_end = [args.roi_center[0] - args.roi[0] // 2, args.roi_center[0] + args.roi[0] // 2,
                                       args.roi_center[1] - args.roi[1] // 2, args.roi_center[1] + args.roi[1] // 2]
+    if args.ignore_last_phase:
+        irf = irf[:-1, ...]
     irf = irf[..., y_start:y_end, x_start:x_end]
     if args.use_average_roi_irf:
         irf = irf.mean(axis=(-2, -1))       # (T, 2): one IRF phasor for the whole ROI
@@ -77,7 +83,15 @@ def main():
         print(f"[{n}/{len(files)}] {label}")
         try:
             data = imread(path).astype(np.float32)[..., y_start:y_end, x_start:x_end] - args.bg
-            dft = ft_data(data, args.phase_step, args.period, bg=args.bg, gate_idx=gate_idx) / dft_irf
+            if args.subtract_blank is not None:
+                blank = imread(args.subtract_blank).astype(np.float32)[..., y_start:y_end, x_start:x_end]
+                data = data - blank
+            if args.ignore_last_phase:
+                data = data[:-1, ...]
+            dft = ft_data(data, args.phase_step, args.period,
+                          bg=args.bg, gate_idx=gate_idx, threshold=args.threshold) / dft_irf
+            if args.tau_ref > 0.0:
+                dft = correct_for_lifetime(dft, args.tau_ref * 1e-9, freq)
             del data
             if data_dir is not None:
                 np.save(data_dir / f"{label}.npy", dft)
@@ -120,6 +134,8 @@ def plot_phasor(dft, label, freq, save_path=None, close=True):
     plt.ylim(-0.1, 0.6)
     plt.colorbar()
     plt.title(label, fontsize=8)
+    # make aspect 1:1
+    plt.gca().set_aspect('equal', adjustable='box')
     if save_path is not None:
         plt.savefig(save_path / f"{label}.png")
     if close:
@@ -138,9 +154,20 @@ def plot_lifetime_hist(dft, label, freq, save_path=None, close=True):
     tau_phi = s/(omega*g)
     tau_mod = 1/omega * np.sqrt(1/(g**2 + s**2) - 1)
 
+    # lifetimes of the mean phasor (average g, s first, then convert; robust to noisy pixels)
+    G, S = np.mean(g), np.mean(s)
+    mean_tau_phase = S / (omega * G)
+    M2 = G**2 + S**2
+    mean_tau_mod = np.sqrt(1/M2 - 1) / omega if M2 < 1 else np.nan
+    # per-pixel alternative: medians ignore the heavy tails and the NaN (|h| > 1) pixels
+    median_tau_phase = np.nanmedian(tau_phi)
+    median_tau_mod = np.nanmedian(tau_mod)
+
     fh, axs = plt.subplots(2, 1, figsize=(6, 8))
-    axs[0].hist(tau_phi*1e9, bins=50, alpha=0.7, label='Phase Lifetime', range=(-1, 10))
-    axs[1].hist(tau_mod*1e9, bins=50, alpha=0.7, label='Modulation Lifetime', range=(-1, 10))
+    axs[0].hist(tau_phi*1e9, bins=50, alpha=0.7, range=(-1, 10),
+                label=f'Phase Lifetime (mean phasor {mean_tau_phase*1e9:.2f} ns, median {median_tau_phase*1e9:.2f} ns)')
+    axs[1].hist(tau_mod*1e9, bins=50, alpha=0.7, range=(-1, 10),
+                label=f'Modulation Lifetime (mean phasor {mean_tau_mod*1e9:.2f} ns, median {median_tau_mod*1e9:.2f} ns)')
     axs[0].set_xlabel('Lifetime (ns)')
     axs[1].set_xlabel('Lifetime (ns)')
     axs[0].set_ylabel('Frequency')
@@ -158,10 +185,8 @@ def ft_data(data, phase_step, period, gate_idx=1, bg=100, threshold=0):
     
     # 1 = g, 0 = u
     g_over_gplusu = data[:,gate_idx,...] / (data[:,1,...] + data[:,0,...])
-    g_mask = data[:, gate_idx, ...] < threshold
-    u_mask = data[:, 0, ...] < threshold
+    g_and_u_mask = data[:, gate_idx, ...] + data[:, int(not bool(gate_idx)), ...] < threshold
     # OR operation on two masks
-    g_and_u_mask = g_mask | u_mask
     g_over_gplusu[g_and_u_mask] = np.nan
 
     # get phases
@@ -179,6 +204,15 @@ def ft_data(data, phase_step, period, gate_idx=1, bg=100, threshold=0):
     dft = np.sum(g_over_gplusu * k[::-1], axis=-1)
     print(dft.shape)
     return dft
+
+def correct_for_lifetime(dft, tau, freq, tau_ref=0.0):
+    """Correct the phasors for a known lifetime tau (in seconds) at the given frequency (in MHz)."""
+    omega = 2*np.pi*freq*1e6
+    # multiply by the phasor of the IRF dye's lifetime tau. ft_data's reversed kernel gives the s > 0
+    # convention, h(tau) = 1/(1 - i omega tau), so this rotates counter-clockwise (longer lifetimes).
+    # (tau_ref here is a pure time delay, default 0, not a lifetime)
+    correction = np.exp(-1j * omega * tau_ref) / (1 - 1j * omega * tau)
+    return dft * correction
 
 if __name__ == "__main__":
     main()

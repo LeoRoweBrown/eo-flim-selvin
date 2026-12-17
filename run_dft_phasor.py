@@ -1,37 +1,57 @@
 import tkinter as tk
 from tkinter import filedialog
 import subprocess
+import argparse
 
-print("-----running dft phasor script-----")
+def main():
 
-root = tk.Tk()
-root.withdraw()
+    print("-----running dft phasor script-----")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 
-# Open the file explorer and capture the selected file path
-irf_path = filedialog.askopenfilename(
-    initialdir="/",
-    title="Select an IRF file",
-    filetypes=(("TIFF files", "*.tif"), ("All files", "*.*"))
-)
+    p.add_argument("--duty-cycle", type=float, default=0.5)
+    p.add_argument("--threshold", type=float, default=0.0, help="threshold (excluding bg)")
+    p.add_argument("--ignore-last-phase", action="store_true")
+    p.add_argument("--tau-ref", type=float, default=0.0, help="lifetime of the IRF dye [ns] (MB ~0.3)")
+    args = p.parse_args()
 
-data_path = filedialog.askdirectory(
-    initialdir="/",
-    title="Select a data directory"
-)
+    root = tk.Tk()
+    root.withdraw()
 
-out_path = filedialog.askdirectory(
-    initialdir="/",
-    title="Select an output directory"
-)
+    # Open the file explorer and capture the selected file path
+    irf_path = filedialog.askopenfilename(
+        initialdir="/",
+        title="Select an IRF file",
+        filetypes=(("TIFF files", "*.tif"), ("All files", "*.*"))
+    )
 
-print(f"Reading data: {data_path}")
-print(f"IRF file: {irf_path}")
-print(f"Output directory: {out_path}")
+    data_path = filedialog.askdirectory(
+        initialdir="/",
+        title="Select a data directory"
+    )
 
-cmd = ["C:\\Users\\leorb\\.conda\\envs\\image\\python.exe",
-       "dft_bowman_method.py", data_path, "--irf", irf_path, "--out", out_path, "--hide-plots"]
+    out_path = filedialog.askdirectory(
+        initialdir="/",
+        title="Select an output directory"
+    )
 
-cmd = " ".join(cmd)
-print("Command:", cmd)
+    print(f"Reading data: {data_path}")
+    print(f"IRF file: {irf_path}")
+    print(f"Output directory: {out_path}")
 
-subprocess.run(cmd)
+    cmd = ["C:\\Users\\leorb\\.conda\\envs\\image\\python.exe",
+        "dft_bowman_method.py", data_path,
+        "--irf", irf_path,
+        "--out", out_path,
+        "--hide-plots",
+        "threshold",  f"{args.threshold:0.1f}",
+        "duty-cycle", f"{args.duty_cycle:0.2f}",
+        "ignore-last-phase", f"{args.ignore_last_phase}",
+        "tau-ref", f"{args.tau_ref:0.2f}"]
+
+    cmd = " ".join(cmd)
+    print("Command:", cmd)
+
+    subprocess.run(cmd)
+
+if __name__ == "__main__":
+    main()
